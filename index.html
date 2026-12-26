@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://api.github.com">
+<title>Price watch</title>
+<style>
+:root{color-scheme:light dark;--bg:#eef1f4;--card:#fff;--ink:#17233a;--line:#c5ccd8;--blue:#1f4fd8;--deal:#0f7a4a}
+@media(prefers-color-scheme:dark){:root{--bg:#141b29;--card:#1e2738;--ink:#eef1f7;--line:#3b465c;--blue:#4a72e8;--deal:#4ecb8d}}
+body{margin:0 auto;max-width:640px;padding:20px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+h1{font-size:2.2rem;margin:0 0 12px}
+input,button{font:inherit;padding:10px;border-radius:6px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+input{width:100%;box-sizing:border-box;margin-bottom:8px}
+button{background:var(--blue);border-color:var(--blue);color:#fff;cursor:pointer}
+li{list-style:none;background:var(--card);border-left:8px solid var(--line);padding:12px 14px;margin:10px 0;overflow-wrap:anywhere}
+li.buy{border-color:var(--deal)}
+li strong{display:block;font-size:1.5rem}
+a{color:inherit}ul{padding:0}[hidden]{display:none}
+</style>
+<h1>Price watch</h1>
+<form id="login">
+<input id="repo" placeholder="GitHub repository, like yourname/price-alert" required>
+<input id="token" type="password" placeholder="GitHub access token" required>
+<button>Connect</button>
+</form>
+<main id="app" hidden>
+<form id="add">
+<input id="url" placeholder="Product link" required>
+<input id="target" type="number" min="1" step="any" placeholder="Target price" required>
+<input id="selector" placeholder="Price CSS selector (optional)">
+<button>Track product</button>
+</form>
+<button id="refresh">Refresh prices</button> <button id="logout">Disconnect</button>
+<ul id="list"></ul>
+</main>
+<p id="msg" role="status"></p>
+<script>
+const $ = id => document.getElementById(id);
+let repo = '', token = '';
+try { repo = localStorage.pwRepo || ''; token = localStorage.pwToken || ''; } catch {}
+
+async function api(path, options = {}) {
+  const res = await fetch(`https://api.github.com/repos/${repo}${path}`, {
+    ...options, cache: 'no-store',
+    headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json' }
+  });
+  if (!res.ok) throw Object.assign(new Error(`GitHub error ${res.status}. Check the repository name and token.`), { status: res.status });
+  return res.json();
+}
+
+async function read(file, empty) {
+  try {
+    const f = await api(`/contents/${file}`);
+    const bytes = Uint8Array.from(atob(f.content.replace(/\n/g, '')), c => c.charCodeAt(0));
+    return { data: JSON.parse(new TextDecoder().decode(bytes)), sha: f.sha };
+  } catch (e) {
+    if (e.status === 404) return { data: empty };
+    throw e;
+  }
+}
+
+async function change(edit) {
+  const { data, sha } = await read('products.json', []);
+  const bytes = new TextEncoder().encode(JSON.stringify(edit(data), null, 2));
+  await api('/contents/products.json', { method: 'PUT', body: JSON.stringify({
+    message: 'Update products', sha, content: btoa(String.fromCharCode(...bytes)) }) });
+}
+
+function add(parent, tag, text) {
+  const el = parent.appendChild(document.createElement(tag));
+  el.textContent = text;
+  return el;
+}
+
+async function show() {
+  await api('');
+  const products = (await read('products.json', [])).data;
+  const results = (await read('results.json', {})).data;
+  $('login').hidden = true;
+  $('app').hidden = false;
+  $('list').textContent = products.length ? '' : 'No products yet. Add a link to start tracking.';
+  for (const p of products) {
+    const r = results[p.url] || {};
+    const li = add($('list'), 'li', '');
+    add(li, 'div', r.title || 'New product');
+    add(li, 'strong', r.price ? `Now ${r.price.toLocaleString('en-IN')}` : 'No price yet');
+    if (r.price && r.price <= p.target) li.className = 'buy';
+    add(li, 'div', `Target ${p.target.toLocaleString('en-IN')}. ` +
+      (r.error || (li.className ? 'Buy now.' : r.price ? 'Waiting for a drop.' : 'Check pending.')) +
+      (r.checked ? ` Checked ${new Date(r.checked).toLocaleString()}.` : ''));
+    const link = add(li, 'a', 'Open product');
+    if (/^https?:\/\//.test(p.url)) { link.href = p.url; link.target = '_blank'; link.rel = 'noopener'; }
+    li.append(' ');
+    add(li, 'button', 'Remove').onclick = () => run(() => change(list => list.filter(x => x.url !== p.url)), 'Removed.');
+  }
+}
+
+async function run(task, done = '') {
+  $('msg').textContent = 'Working…';
+  try { await task(); await show(); $('msg').textContent = done; }
+  catch (e) { $('msg').textContent = e.message; }
+}
+
+$('login').onsubmit = e => {
+  e.preventDefault();
+  repo = $('repo').value.trim(); token = $('token').value.trim();
+  run(async () => { await api(''); try { localStorage.pwRepo = repo; localStorage.pwToken = token; } catch {} });
+};
+$('add').onsubmit = e => {
+  e.preventDefault();
+  const url = ($('url').value.match(/https?:\/\/\S+/) || [])[0];
+  if (!url) return void ($('msg').textContent = 'Paste a full link starting with https://');
+  const item = { url, target: Number($('target').value), selector: $('selector').value.trim() };
+  run(async () => { await change(list => [...list.filter(x => x.url !== url), item]); $('add').reset(); },
+    'Saved. The first price usually appears in a few minutes. Then press Refresh prices.');
+};
+$('refresh').onclick = () => run(async () => {}, 'Refreshed.');
+$('logout').onclick = () => { try { localStorage.removeItem('pwRepo'); localStorage.removeItem('pwToken'); } catch {} location.reload(); };
+if (repo && token) run(async () => {});
+</script>
+</html>
